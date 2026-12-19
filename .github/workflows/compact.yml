@@ -1,0 +1,136 @@
+name: Clean old wheels (keep latest N versions, no history)
+
+on:
+  workflow_dispatch:
+    inputs:
+      keep:
+        type: number
+        default: 5
+  workflow_call:
+    inputs:
+      called:
+        type: boolean
+        default: true
+      target_repo:
+        type: string
+        default: ""
+      branch:
+        type: string
+        default: "main"
+      keep:
+        type: number
+        default: 5
+    secrets:
+      WHEELS_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout own repository (manual run)
+        if: ${{ !inputs.called }}
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Checkout target repository (called)
+        if: ${{ inputs.called }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.target_repo }}
+          ref: ${{ inputs.branch }}
+          token: ${{ secrets.WHEELS_TOKEN }}
+          fetch-depth: 0
+
+      - name: Delete old wheel versions
+        env:
+          KEEP: ${{ inputs.keep }}
+        run: |
+          keep="${KEEP:-5}"
+          
+          # Kivételek: ezeknek a csomagoknak a wheeljeit nem bántjuk.
+          # Szóközzel elválasztva; kötőjel és aláhúzás is jó, kis/nagybetű nem számít.
+          exceptions=(zeroconf numpy multidict)
+          
+          # Ha a workflow bemenetből akarod adni (szóközzel elválasztott lista):
+          # read -r -a exceptions <<< "${EXCEPTIONS:-}"
+          
+          # Normalizált kivétel-halmaz: kisbetű, kötőjel -> aláhúzás
+          declare -A skip
+          for e in "${exceptions[@]}"; do
+            e="${e,,}"
+            skip["${e//-/_}"]=1
+          done
+          
+          echo "=== Régi .whl verziók törlése (csomagonként marad: $keep) ==="
+          echo "Kivételek: ${exceptions[*]:-nincs}"
+          
+          while IFS= read -r dir; do
+            echo "--- $dir ---"
+            (
+              cd "$dir"
+              for pkg in $(printf '%s\n' *.whl | cut -d- -f1 | sort -u); do
+                norm="${pkg,,}"
+                norm="${norm//-/_}"
+                if [[ -n "${skip[$norm]:-}" ]]; then
+                  echo "kihagyva (kivétel): $pkg"
+                  continue
+                fi
+          
+                mapfile -t old < <(
+                  printf '%s\n' "$pkg"-[0-9]*.whl | cut -d- -f2 | sort -uV | head -n -"$keep"
+                )
+                for ver in "${old[@]}"; do
+                  for f in "$pkg-$ver-"*.whl; do
+                    rm -v -- "$f"
+                  done
+                done
+              done
+            )
+          done < <(find . -type f -name '*.whl' -not -path './.git/*' -printf '%h\n' | sort -u)
+          
+          echo "Megmaradt .whl fájlok száma: $(find . -name '*.whl' -not -path './.git/*' | wc -l)"
+
+      - name: Generate index.html
+        env:
+          INDEX_DIR: "."
+        run: |
+          dir="${INDEX_DIR:-.}"
+          {
+            echo '<!DOCTYPE html><html><head><meta charset="utf-8"><title>musllinux wheels</title></head><body>'
+            echo '<h1>musllinux wheels</h1>'
+            echo "<p>Last cleanup: $(date -u +'%Z %Y-%b-%d %T')</p>"
+            echo '<ul>'
+            printf '%s\n' "$dir"/*.whl | sort -V | while read -r f; do
+              [ -f "$f" ] || continue
+              filename=$(basename "$f")
+              echo "<li><a href=\"$filename\">$filename</a></li>"
+            done
+            echo '</ul>'
+            echo '</body></html>'
+          } > "$dir/index.html"
+          echo "index.html létrehozva: $(grep -c '<li>' "$dir/index.html") fájl"
+
+      - name: Create orphan commit and force-push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout --orphan temp-clean
+          git add -A
+
+          if git diff --staged --quiet; then
+            echo "Nincs változás."
+            git commit --allow-empty -m "Clean: remove old wheels (no history)"
+          else
+            git commit -m "Clean: remove old wheels (no history)"
+          fi
+
+          git branch -D main || true
+          git branch -m main
+          git push -f origin main
