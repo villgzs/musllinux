@@ -1,0 +1,207 @@
+# jobs:
+#  slim:
+#    uses: ./.github/workflows/slimming.yml
+#    with:
+#      wheel_dir: wheels
+#      dry_run: true
+
+name: Slimming
+
+# Manual trigger and reusable (workflow_call) trigger share the same inputs.
+on:
+  workflow_dispatch:
+    inputs:
+      wheel_dir:
+        description: "Directory containing the *.whl files (relative to the repository root)"
+        type: string
+        default: "."
+      dry_run:
+        description: "Dry run: only list what would be deleted"
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      wheel_dir:
+        description: "Directory containing the *.whl files (relative to the repository root)"
+        type: string
+        required: false
+        default: "."
+      dry_run:
+        description: "Dry run: only list what would be deleted"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write   # needed only to commit the deletions when dry_run is false
+
+concurrency:
+  group: slimming-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  slim:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      WHEEL_DIR: ${{ inputs.wheel_dir }}
+      DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Merge requirements and delete outdated wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          fetch() {  # fetch <path> <ref> <output file>
+              local path="$1" ref="$2" out="$3" tmp
+              tmp="$(mktemp)"
+
+              if ! gh api -H "Accept: application/vnd.github.raw+json" \
+                      "repos/home-assistant/core/contents/${path}?ref=${ref}" > "$tmp"; then
+                  echo "ERROR: download failed: ${path} @ ${ref}" >&2
+                  rm -f "$tmp"
+                  exit 1
+              fi
+
+              # there must be at least one real (non-empty, non-comment) line
+              if ! grep -qvE '^[[:space:]]*(#|$)' "$tmp"; then
+                  echo "ERROR: file is empty or contains only comments: ${path} @ ${ref}" >&2
+                  rm -f "$tmp"
+                  exit 1
+              fi
+
+              mv -- "$tmp" "$out"
+              echo "------------------------------------------------------"
+              head -n 10 "$out" || true
+          }
+
+          echo "------------------------------------------------------"
+          LASTLIST="$(gh api repos/home-assistant/core/releases --jq '.[0:10] | .[].tag_name')"
+          echo "Latest releases: ${LASTLIST}"
+          LASTRELEASE=$(head -n 1 <<< "${LASTLIST}" )
+          echo "Latest release:        ${LASTRELEASE}"
+          LAST_STABLE="$(gh api repos/home-assistant/core/releases/latest --jq '.tag_name')"
+          echo "Latest stable release: ${LAST_STABLE}"
+          echo "------------------------------------------------------"
+  
+          fetch requirements.txt      dev            A_requirements.txt
+          fetch requirements.txt      ${LASTRELEASE} B_requirements.txt
+          fetch requirements.txt      ${LAST_STABLE} C_requirements.txt
+          fetch requirements_all.txt  dev            D_requirements.txt
+          fetch requirements_all.txt  ${LASTRELEASE} E_requirements.txt
+          fetch requirements_all.txt  ${LAST_STABLE} F_requirements.txt
+          echo "------------------------------------------------------"
+
+          cat A_requirements.txt B_requirements.txt C_requirements.txt D_requirements.txt E_requirements.txt F_requirements.txt \
+              | tr -d '\r' \
+              | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+              | grep -v -e '^$' -e '^#' \
+              | awk '
+                  {
+                      line = $0
+                      name = line
+                      sub(/[[:space:]]*(==|>=|<=|~=|!=|===|<|>|;|\[|@).*/, "", name)
+                      print tolower(name) "\t" line
+                  }
+              ' \
+              | sort -t$'\t' -k1,1 -k2,2 -u \
+              | cut -f2- > R_requirements.txt
+          echo "------------------------------------------------------"
+          head -n 10 R_requirements.txt || true
+          echo "------------------------------------------------------"
+
+          # --- Read R: normalized package name -> pinned (==) versions -------
+          declare -A KNOWN=()    # is the package listed in R?
+          declare -A PINNED=()   # " ver1  ver2 " style list
+
+          while IFS=$'\t' read -r name ver; do
+              [ -z "$name" ] && continue
+              KNOWN["$name"]=1
+              [ -n "$ver" ] && PINNED["$name"]+=" $ver "
+          done < <(
+              awk '
+                  {
+                      line = $0
+                      name = line
+                      sub(/[[:space:]]*(===|==|>=|<=|~=|!=|<|>|;|\[|@).*/, "", name)
+                      name = tolower(name)
+                      gsub(/[-_.]+/, "-", name)
+                      ver = ""
+                      if (match(line, /===?[[:space:]]*[^[:space:];,]+/)) {
+                          ver = substr(line, RSTART, RLENGTH)
+                          sub(/^===?[[:space:]]*/, "", ver)
+                          ver = tolower(ver)
+                      }
+                      print name "\t" ver
+                  }
+              ' R_requirements.txt
+          )
+
+          # --- Check wheel files ----------------------------------------------
+          deleted=0
+          saved=0
+          while IFS= read -r -d '' whl; do
+              base="$(basename "$whl" .whl)"
+              # wheel name: {package}-{version}(-{build})?-{python}-{abi}-{platform}
+              IFS='-' read -r wname wver _ <<< "$base"
+              wname="$(printf '%s' "${wname,,}" | tr -s '_.' '--')"
+              wver="${wver,,}"
+
+              # not in R, or no pinned version -> never touch it
+              [ -n "${KNOWN[$wname]:-}" ]  || continue
+              [ -n "${PINNED[$wname]:-}" ] || continue
+
+              if [[ "${PINNED[$wname]}" != *" $wver "* ]]; then
+                  size="$(stat -c %s -- "$whl")"    # size BEFORE deleting
+                  if [ "$DRY_RUN" = "1" ]; then
+                      echo "[DRY-RUN] would delete: $whl ($(numfmt --to=iec --suffix=B "$size"); in R:${PINNED[$wname]})"
+                  else
+                      echo "Deleting: $whl ($(numfmt --to=iec --suffix=B "$size"); in R:${PINNED[$wname]})"
+                      rm -f -- "$whl"
+                  fi
+                  deleted=$((deleted + 1))
+                  saved=$((saved + size))
+              fi
+          done < <(find "$WHEEL_DIR" -maxdepth 1 -type f -name '*.whl' -print0 | LC_ALL=C sort -zV)
+
+          if [ "$DRY_RUN" = "1" ]; then
+              label="Space that can be saved"
+          else
+              label="Space saved"
+          fi
+          summary="Affected wheel files: $deleted
+          $label: $(numfmt --to=iec --suffix=B "$saved") (${saved} bytes)"
+
+          echo "------------------------------------------------------"
+          echo "$summary"
+          {
+              echo "### Slimming result"
+              echo "- Mode: $([ "$DRY_RUN" = "1" ] && echo 'dry run' || echo 'delete')"
+              echo "- Affected wheel files: $deleted"
+              echo "- $label: $(numfmt --to=iec --suffix=B "$saved") (${saved} bytes)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload merged requirements
+        uses: actions/upload-artifact@v4
+        with:
+          name: R_requirements
+          path: R_requirements.txt
+
+      - name: Commit deletions
+        if: ${{ inputs.dry_run == false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # stage only deletions/modifications of tracked files in the wheel directory
+          git add -u -- "$WHEEL_DIR"
+          if git diff --cached --quiet; then
+              echo "Nothing to commit."
+          else
+              git commit -m "chore: remove outdated wheel files (slimming)"
+              git push
+          fi
